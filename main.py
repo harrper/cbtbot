@@ -461,7 +461,9 @@ def require_admin(request):
 async def bridge_status(request: Request):
     require_admin(request)
     return {"version":VERSION,"connected":broker.connected.is_set(),"active":len(broker.pending),
-        "last_result":broker.last_result,"openai_api_key_present":bool(os.getenv("OPENAI_API_KEY"))}
+        "last_result":broker.last_result,"openai_api_key_present":bool(os.getenv("OPENAI_API_KEY")),
+        "owner_delivery_test": (request.app.state.helper.state.db.execute("SELECT status FROM jobs WHERE id=-20261209001").fetchone() or [None])[0],
+        "webhook": await request.app.state.helper.telegram("getWebhookInfo")}
 
 
 @app.post("/internal/bridge-probe")
