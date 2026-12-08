@@ -43,6 +43,28 @@ class SecurityTests(unittest.TestCase):
         text,images=Helper.output({"output":[{"type":"message","content":[{"type":"output_text","text":"x = 5"}]}]})
         self.assertEqual(text,"x = 5");self.assertEqual(images,[])
 
+class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vika_task_acknowledged_and_owner_context_never_sent(self):
+        state=State(":memory:")
+        state.remember(OWNER,"user",[{"type":"input_text","text":"OWNER PRIVATE CANARY"}])
+        state.remember(VIKA,"user",[{"type":"input_text","text":"VIKA OWN CONTEXT"}])
+        helper=Helper.__new__(Helper);helper.state=state
+        events=[]
+        async def say(uid,text):
+            events.append(("say",uid,text))
+        async def response(messages,image=False):
+            events.append(("model",VIKA,json.dumps(messages)))
+            return {"output":[{"type":"message","content":[{"type":"output_text","text":"Ответ: 7"}]}]}
+        helper.say=say;helper.response=response;helper.telegram=AsyncMock()
+        await helper.process(1,update()["message"])
+        self.assertEqual(events[0],("say",VIKA,"Задачу приняла, вернусь с ответом"))
+        model=next(e[2] for e in events if e[0]=="model")
+        self.assertNotIn("OWNER PRIVATE CANARY",model)
+        self.assertIn("VIKA OWN CONTEXT",model)
+        self.assertEqual(events[-1],("say",VIKA,"Ответ: 7"))
+        self.assertNotIn("Ответ: 7",json.dumps(state.history(OWNER)))
+        state.db.close()
+
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_forgery_and_unknown_user(self):
         import httpx
