@@ -140,13 +140,6 @@ class Helper:
         await self.telegram("setWebhook", {"url":self.url+"/telegram/webhook",
             "secret_token":self.secret, "allowed_updates":["message"], "max_connections":2,
             "drop_pending_updates":False})
-        await self.telegram("setMyName", {"name":"Помощница Вики"})
-        await self.telegram("setMyDescription", {"description":"Личная ИИ-помощница: учеба, вопросы, фотографии заданий и картинки. Доступ только Вике и папе. Данные и диалоги раздельные."})
-        await self.telegram("setMyCommands", {"commands":[
-            {"command":"start","description":"Знакомство"},
-            {"command":"new","description":"Новый разговор"},
-            {"command":"stop","description":"Отменить задачи"},
-            {"command":"image","description":"Нарисовать картинку"}]})
         self.ready = True
         log.info("Webhook registered; version=%s", VERSION)
 
