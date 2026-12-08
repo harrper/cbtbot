@@ -149,6 +149,19 @@ class Helper:
         self.ready = True
         log.info("Webhook registered; version=%s", VERSION)
 
+    async def maintain_webhook(self):
+        while True:
+            await asyncio.sleep(30)
+            try:
+                info = await self.telegram("getWebhookInfo")
+                if info.get("url") != self.url+"/telegram/webhook":
+                    log.warning("Webhook changed externally; restoring")
+                    await self.telegram("setWebhook", {"url":self.url+"/telegram/webhook",
+                        "secret_token":self.secret,"allowed_updates":["message"],"max_connections":2,
+                        "drop_pending_updates":False})
+            except Exception as exc:
+                log.warning("Webhook check failed: %s",type(exc).__name__)
+
     async def download(self, file_id, mime):
         f = await self.telegram("getFile", {"file_id":file_id})
         if f.get("file_size", 0) > 15*1024*1024:
@@ -293,6 +306,7 @@ async def lifespan(app):
         app.state.helper = helper
         await helper.setup()
         workers = [asyncio.create_task(helper.worker(uid)) for uid in ALLOWED]
+        workers.append(asyncio.create_task(helper.maintain_webhook()))
         try:
             yield
         finally:
@@ -373,3 +387,33 @@ async def selftest(request: Request):
     with helper.state.db:
         helper.state.db.execute("UPDATE diagnostics SET result=? WHERE name='selftest'",(json.dumps(checks),))
     return checks
+
+
+@app.post("/internal/verify")
+async def verify(request: Request):
+    helper = request.app.state.helper
+    if not hmac.compare_digest(request.headers.get("x-admin-secret",""),helper.secret):
+        raise HTTPException(403,"Forbidden")
+    info = await helper.telegram("getWebhookInfo")
+    body = await request.json()
+    if body.get("repair") and info.get("url") != helper.url+"/telegram/webhook":
+        await helper.setup()
+        info = await helper.telegram("getWebhookInfo")
+    delivered = False
+    if body.get("deliver_owner_probe"):
+        # Idempotent and only the authorized owner, never Vika or an arbitrary destination.
+        with helper.state.db:
+            fresh = helper.state.db.execute("INSERT OR IGNORE INTO diagnostics VALUES('owner_probe',?)",('{"status":"sending"}',)).rowcount
+        if fresh:
+            data = body.get("math_image","")
+            if not data.startswith("data:image/png;base64,") or len(data)>200000:
+                raise HTTPException(400,"Small PNG fixture required")
+            raw = base64.b64decode(data.split(",",1)[1])
+            await helper.say(OWNER,"Тест новой помощницы: ответы на текст и фото задания, а также генерация картинки проверены. Этот бот теперь работает отдельно; диалоги Вики и папы разделены. Тестовое изображение ниже — проверка доставки файлов.")
+            await helper.telegram("sendPhoto",{"chat_id":str(OWNER)},files={"photo":("test.png",raw,"image/png")})
+            with helper.state.db:
+                helper.state.db.execute("UPDATE diagnostics SET result=? WHERE name='owner_probe'",('{"status":"sent"}',))
+            delivered = True
+    return {"webhook_url":info.get("url"),"expected_url":helper.url+"/telegram/webhook",
+        "pending":info.get("pending_update_count"),"last_error_date":info.get("last_error_date"),
+        "last_error_message":info.get("last_error_message"),"owner_probe_delivered":delivered}
