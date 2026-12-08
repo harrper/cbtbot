@@ -1,44 +1,10 @@
-# КПТ Telegram Bot
+# Private Telegram helper
+Autonomous Railway webhook service for Vika and the owner only. Separate SQLite histories and a durable per-user queue. No Google, Obsidian, MCP, computer tools, filesystem model tools or shared conversation context.
 
-Минимальный тестовый Telegram-бот для проверки деплоя на хостинге.
+Required environment: TELEGRAM_BOT_TOKEN, OPENAI_API_KEY, WEBHOOK_SECRET (random 32+ characters), PUBLIC_URL. DATABASE_PATH defaults to /data/assistant.sqlite3 on a persistent volume. Models: OPENAI_MODEL and IMAGE_MODEL. Access is a hard-coded fail-closed allowlist of the two approved IDs; groups are ignored.
 
-## Переменные окружения
+Build runs security and isolation tests. Deployment registers a Telegram webhook; no personal Telegram account session or scheduled chat monitoring is used. Do not run competing polling clients. Existing Google credentials must be removed from this service.
 
-Обязательная:
+Commands: /start, /new (clear only your context), /stop (cancel your tasks), /image. Images, voice and text are accepted. Unknown file types are not executed. Model calls use store=false and only this user's last turns. Provider data-retention policies still apply. SQLite holds this bot's chats only; generated images use Telegram file IDs. Jobs are retained for seven days for deduplication; per-user context is bounded to 20 entries. Interrupted in-flight jobs are marked uncertain, never blindly retried.
 
-```text
-TELEGRAM_BOT_TOKEN=токен_из_BotFather
-OPENAI_API_KEY=ключ_OpenAI
-GOOGLE_SHEET_ID=ID_Google_Таблицы
-GOOGLE_SERVICE_ACCOUNT_JSON=JSON_сервисного_аккаунта_Google
-# или GOOGLE_SERVICE_ACCOUNT_JSON_BASE64=JSON_сервисного_аккаунта_в_base64
-```
-
-Необязательная, но полезная для личного бота:
-
-```text
-ALLOWED_TELEGRAM_USER_ID=ваш_telegram_id
-OPENAI_EXTRACTION_MODEL=gpt-5.4
-TIMEZONE=Europe/Moscow
-DAY_JOURNAL_SHEET_TITLE=Дневник за день
-NOTES_SHEET_TITLE=Заметки
-```
-
-Дневник за день хранит дату внесения, исходный текст, явно названный день
-записи, краткое содержание, эмоциональное состояние, время отхода ко сну,
-время пробуждения и длительность сна в часах. Если день, эмоциональная оценка или
-одно из времён сна не названы, бот попросит уточнение.
-
-Отдельный лист `Заметки` хранит дату и время сохранения, полный текст, день
-события и тип: `Свободная заметка` или `Отчёт о шахматной партии`.
-
-Для сохранения в Google Sheets нужно создать сервисный аккаунт в Google Cloud,
-включить Google Sheets API и дать email сервисного аккаунта доступ на редактирование
-к нужной Google Таблице.
-
-## Локальный запуск
-
-```bash
-pip install -r requirements.txt
-TELEGRAM_BOT_TOKEN=... python main.py
-```
+POST /internal/selftest with the secret header and a small math_image data URI performs one cached live probe without reading history or sending Telegram messages. Public /health contains only status/version. All logs omit message text and provider URLs.
