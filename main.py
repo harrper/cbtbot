@@ -11,9 +11,10 @@ import time
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+import uuid
 
-VERSION = "vika-1.0"
+VERSION = "codex-relay-2.0"
 OWNER = 222631244
 VIKA = 6771454813
 ALLOWED = frozenset({OWNER, VIKA})
@@ -30,7 +31,7 @@ SYSTEM = """Ты ИИ-помощница Вики. Ты не её отец и н
 В Telegram используй простой текст, понятные формулы без LaTeX-разметки.
 На личный вопрос к отцу объясни, что нужно написать ему лично."""
 ACK = "Задачу приняла, вернусь с ответом"
-INTRO = """Привет! Я ИИ-помощница. Можешь задать вопрос, прислать фото задания или попросить нарисовать картинку.
+INTRO = """Привет! Я ИИ-помощница. Можешь задать вопрос, прислать фото задания или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
 У меня нет доступа к данным папы и его перепискам. Каждый из вас общается со мной отдельно.
 /new — начать новый разговор
 /stop — отменить мои текущие задачи
@@ -114,7 +115,7 @@ class Helper:
     def __init__(self, state, client):
         self.state, self.client = state, client
         self.token = os.environ["TELEGRAM_BOT_TOKEN"]
-        self.key = os.environ["OPENAI_API_KEY"]
+        self.key = ""
         self.secret = os.environ["WEBHOOK_SECRET"]
         self.url = os.environ["PUBLIC_URL"].rstrip("/")
         self.ready = False
@@ -185,19 +186,26 @@ class Helper:
             result.append({"role":m["role"], "content":parts})
         return result
 
-    async def response(self, messages, image=False):
-        payload = {"model":os.getenv("OPENAI_MODEL","gpt-6.2-sol"),
-            "instructions":SYSTEM, "input":await self.hydrate(messages),
-            "store":False, "reasoning":{"effort":"medium"}, "max_output_tokens":4000,
-            "tools":[{"type":"web_search"}, {"type":"image_generation","model":os.getenv("IMAGE_MODEL","gpt-image-2.5-flare")}]}
-        if image:
-            payload["tool_choice"] = {"type":"image_generation"}
-        r = await self.client.post("https://api.openai.com/v1/responses",
-            headers={"Authorization":"Bearer "+self.key}, json=payload, timeout=300)
-        if r.status_code != 200:
-            log.warning("OpenAI status=%s", r.status_code)
-            raise RuntimeError("OpenAI status "+str(r.status_code))
-        return r.json()
+    async def response(self, messages, image=False, uid=None):
+        if uid not in ALLOWED:
+            raise RuntimeError("Missing authorized user")
+        # Only the current message goes to the isolated local agent. No legacy history is exported.
+        current = await self.hydrate([messages[-1]])
+        inputs = []
+        for part in current[0]["content"]:
+            if part.get("type") == "input_text":
+                inputs.append({"type":"text","text":part["text"]})
+            elif part.get("type") == "input_image":
+                inputs.append({"type":"image","url":part["image_url"]})
+        result = await broker.request(uid,inputs,self.state.epoch(uid))
+        output = []
+        if result.get("text"):
+            output.append({"type":"message","content":[{"type":"output_text","text":result["text"]}]})
+        for raw in result.get("images",[])[:2]:
+            if len(raw)>28*1024*1024:
+                raise RuntimeError("Image too large")
+            output.append({"type":"image_generation_call","result":raw})
+        return {"output":output}
 
     @staticmethod
     def output(result):
@@ -228,13 +236,8 @@ class Helper:
             return  # handled immediately by webhook, even while a model is busy
         parts = []
         if m.get("voice"):
-            raw = await self.download(m["voice"]["file_id"], "audio/ogg")
-            r = await self.client.post("https://api.openai.com/v1/audio/transcriptions",
-                headers={"Authorization":"Bearer "+self.key}, data={"model":"gpt-4o-transcribe"},
-                files={"file":("voice.ogg",raw,"audio/ogg")})
-            if r.status_code != 200:
-                raise RuntimeError("Transcription status "+str(r.status_code))
-            text = r.json().get("text","")
+            await self.say(uid,"В этом режиме пока пришли текст или фотографию задания. Голосовые ещё не подключены.")
+            return
         if text:
             parts.append({"type":"input_text","text":text[:20000]})
         if m.get("photo"):
@@ -251,7 +254,7 @@ class Helper:
         except RuntimeError:
             pass
         history = self.state.history(uid)
-        result = await self.response(history+[{"role":"user","content":parts}], image=cmd=="/image")
+        result = await self.response(history+[{"role":"user","content":parts}], image=cmd=="/image",uid=uid)
         if self.state.epoch(uid) != epoch:
             return
         answer, images = self.output(result)
@@ -295,7 +298,7 @@ class Helper:
 
 @asynccontextmanager
 async def lifespan(app):
-    required = ("TELEGRAM_BOT_TOKEN","OPENAI_API_KEY","WEBHOOK_SECRET","PUBLIC_URL")
+    required = ("TELEGRAM_BOT_TOKEN","WEBHOOK_SECRET","PUBLIC_URL","BRIDGE_SECRET")
     if any(not os.getenv(k) for k in required):
         raise RuntimeError("Missing required service configuration")
     if len(os.environ["WEBHOOK_SECRET"]) < 32:
@@ -343,50 +346,9 @@ async def webhook(request: Request):
     if fresh and cmd in {"/new","/stop"}:
         uid = m["from"]["id"]
         helper.state.cancel(uid,clear=cmd=="/new")
+        await broker.cancel(uid,reset=cmd=="/new")
         await helper.say(uid,"Начинаем новый разговор." if cmd=="/new" else "Задачи отменены. Напиши, когда понадобится помощь.")
     return {"ok":True}
-
-
-@app.post("/internal/selftest")
-async def selftest(request: Request):
-    """Owner-only deployment probe; no Telegram messages or user histories are read/written."""
-    helper = request.app.state.helper
-    if not hmac.compare_digest(request.headers.get("x-admin-secret",""),helper.secret):
-        raise HTTPException(403,"Forbidden")
-    previous = helper.state.db.execute("SELECT result FROM diagnostics WHERE name='selftest'").fetchone()
-    if previous:
-        return json.loads(previous[0])
-    helper.state.db.execute("INSERT INTO diagnostics VALUES('selftest',?)",(json.dumps({"status":"running"}),))
-    helper.state.db.commit()
-    checks = {}
-    try:
-        for name, prompt, image in [
-            ("text","Реши 3x + 5 = 20. Коротко объясни и проверь.",False),
-            ("generation","Нарисуй маленького дружелюбного фиолетового кота на белом фоне.",True)]:
-            result = await helper.response([{"role":"user","content":[{"type":"input_text","text":prompt}]}],image)
-            answer, pictures = helper.output(result)
-            checks[name] = {"ok": bool(pictures) if image else "5" in answer,"answer":answer[:1200],"images":len(pictures)}
-        # A real raster fixture is supplied by the deployment probe, not a Telegram token URL.
-        payload = await request.json()
-        data = payload.get("math_image","")
-        if not data.startswith("data:image/") or len(data)>200000:
-            raise ValueError("Missing small math fixture")
-        r = await helper.response([{"role":"user","content":[{"type":"input_text","text":"Реши уравнение на картинке. Укажи ответ."},
-            {"type":"input_image","image_url":data,"detail":"high"}]}])
-        answer, _ = helper.output(r)
-        checks["vision"] = {"ok":"7" in answer,"answer":answer[:1200]}
-        info = await helper.telegram("getWebhookInfo")
-        checks["webhook"] = {"ok":info.get("url")==helper.url+"/telegram/webhook","pending":info.get("pending_update_count"),"last_error_date":info.get("last_error_date")}
-        me = await helper.telegram("getMe")
-        checks["bot"] = {"username":me.get("username"),"id":me.get("id")}
-        checks["personal_integrations_removed"] = not os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON_BASE64") and not os.getenv("GOOGLE_SHEET_ID")
-        checks["status"] = "done"
-    except Exception as exc:
-        checks["status"] = "failed"
-        checks["error"] = type(exc).__name__ + (": "+str(exc) if isinstance(exc,RuntimeError) else "")
-    with helper.state.db:
-        helper.state.db.execute("UPDATE diagnostics SET result=? WHERE name='selftest'",(json.dumps(checks),))
-    return checks
 
 
 @app.post("/internal/verify")
@@ -417,3 +379,102 @@ async def verify(request: Request):
     return {"webhook_url":info.get("url"),"expected_url":helper.url+"/telegram/webhook",
         "pending":info.get("pending_update_count"),"last_error_date":info.get("last_error_date"),
         "last_error_message":info.get("last_error_message"),"owner_probe_delivered":delivered}
+
+
+class Broker:
+    def __init__(self):
+        self.socket = None
+        self.connected = asyncio.Event()
+        self.pending = {}
+        self.lock = asyncio.Lock()
+        self.last_result = None
+
+    async def send(self,data):
+        async with self.lock:
+            if not self.socket:
+                raise ConnectionError("Local agent unavailable")
+            await self.socket.send_json(data)
+
+    async def request(self,uid,inputs,epoch):
+        if uid not in ALLOWED:
+            raise RuntimeError("Unauthorized")
+        await asyncio.wait_for(self.connected.wait(),timeout=120)
+        jid = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.pending[jid] = future
+        try:
+            await self.send({"type":"task","id":jid,"uid":uid,"input":inputs,"epoch":epoch})
+            return await asyncio.wait_for(future,timeout=600)
+        finally:
+            self.pending.pop(jid,None)
+
+    async def cancel(self,uid,reset=False):
+        if self.socket:
+            with contextlib.suppress(Exception):
+                await self.send({"type":"cancel","uid":uid,"reset":reset})
+
+broker = Broker()
+
+
+@app.websocket("/bridge")
+async def bridge_socket(ws: WebSocket):
+    await ws.accept()
+    try:
+        hello = await asyncio.wait_for(ws.receive_json(),timeout=8)
+        secret = os.environ.get("BRIDGE_SECRET","")
+        if len(secret)<32 or not hmac.compare_digest(str(hello.get("secret","")),secret):
+            await ws.close(code=1008)
+            return
+        if broker.socket:
+            await ws.close(code=1013)
+            return
+        broker.socket = ws
+        broker.connected.set()
+        await broker.send({"type":"ready","version":VERSION})
+        while True:
+            msg = await ws.receive_json()
+            if msg.get("type") == "ping":
+                await broker.send({"type":"pong"})
+                continue
+            if msg.get("type") == "result":
+                future = broker.pending.get(msg.get("id"))
+                if not future or future.done():
+                    continue
+                if msg.get("error"):
+                    future.set_exception(RuntimeError("Local Codex task failed"))
+                else:
+                    value = {"text":str(msg.get("text",""))[:30000],"images":msg.get("images",[])[:2]}
+                    future.set_result(value)
+                    broker.last_result = int(time.time())
+    except (WebSocketDisconnect,asyncio.TimeoutError):
+        pass
+    except Exception as exc:
+        log.warning("Bridge disconnected: %s",type(exc).__name__)
+    finally:
+        if broker.socket is ws:
+            broker.socket = None
+            broker.connected.clear()
+            for future in list(broker.pending.values()):
+                if not future.done():
+                    future.set_exception(ConnectionError("Local agent disconnected"))
+
+
+def require_admin(request):
+    if not hmac.compare_digest(request.headers.get("x-admin-secret",""),os.environ["WEBHOOK_SECRET"]):
+        raise HTTPException(403,"Forbidden")
+
+
+@app.post("/internal/bridge-status")
+async def bridge_status(request: Request):
+    require_admin(request)
+    return {"version":VERSION,"connected":broker.connected.is_set(),"active":len(broker.pending),
+        "last_result":broker.last_result,"openai_api_key_present":bool(os.getenv("OPENAI_API_KEY"))}
+
+
+@app.post("/internal/bridge-probe")
+async def bridge_probe(request: Request):
+    require_admin(request)
+    value = await broker.request(OWNER,[{"type":"text","text":"Техническая проверка Telegram: реши 4x + 2 = 30. Коротко объясни ответ."}],0)
+    answer = value.get("text","")
+    return {"ok":"7" in answer,"answer":answer,"images":len(value.get("images",[])),
+        "backend":"local_codex","api_key_present":bool(os.getenv("OPENAI_API_KEY"))}

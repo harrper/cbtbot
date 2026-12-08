@@ -52,7 +52,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         events=[]
         async def say(uid,text):
             events.append(("say",uid,text))
-        async def response(messages,image=False):
+        async def response(messages,image=False,**kwargs):
             events.append(("model",VIKA,json.dumps(messages)))
             return {"output":[{"type":"message","content":[{"type":"output_text","text":"Ответ: 7"}]}]}
         helper.say=say;helper.response=response;helper.telegram=AsyncMock()
@@ -82,3 +82,24 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class RelayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_api_call_and_current_message_only(self):
+        from unittest.mock import patch
+        from main import broker
+        state=State(":memory:")
+        helper=Helper.__new__(Helper);helper.state=state;helper.hydrate=AsyncMock(side_effect=lambda m:m)
+        messages=[{"role":"user","content":[{"type":"input_text","text":"old context MUST STAY HERE"}]},
+            {"role":"user","content":[{"type":"input_text","text":"new task"}]}]
+        with patch.object(broker,"request",new=AsyncMock(return_value={"text":"answer","images":[]})) as request:
+            answer=await helper.response(messages,uid=VIKA)
+            args=request.await_args.args
+            self.assertEqual(args[0],VIKA)
+            self.assertEqual(args[1],[{"type":"text","text":"new task"}])
+            self.assertNotIn("old context",json.dumps(args))
+            self.assertIn("answer",json.dumps(answer))
+        state.db.close()
+    async def test_unknown_user_cannot_reach_local_agent(self):
+        from main import Broker
+        with self.assertRaises(RuntimeError):
+            await Broker().request(999,[{"type":"text","text":"hello"}],0)
