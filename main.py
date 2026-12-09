@@ -17,12 +17,15 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.7"
+VERSION = "codex-relay-2.8"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
 REPLY_BREAK = "[[NEXT_MESSAGE]]"
 RETAKE = "[[RETAKE]]"
 RECEIPT_EMOJI = "👀"
+AUDIO_HEARD_EMOJI = "👌"
+CHAT_REACTIONS = {"joy": "🎉", "funny": "😁", "warm": "❤", "surprise": "🤯", "support": "🤗"}
+REACTION_MARKER = re.compile(r"\[\[REACTION:([a-z]+)\]\]")
 BUTTERS_STYLE = (
     "Для этого ответа возьми манеру Баттерса из South Park: говори тепло, искренне "
     "и немного застенчиво, с мягким простодушным юмором. Иногда уместно короткое "
@@ -41,6 +44,12 @@ BUTTERS_STYLE = (
     f"шуточного черновика и отделить его от полноценного ответа строкой {RETAKE}. "
     "Полноценный ответ должен работать и без черновика. Для заданий и личных тем "
     "этот приём не используй. "
+    "Иногда по смыслу реагируй эмодзи на входящее сообщение. Для этого в конце ответа "
+    "добавь один служебный маркер: [[REACTION:joy]] (хорошая новость), "
+    "[[REACTION:funny]] (шутка), [[REACTION:warm]] (тёплое сообщение), "
+    "[[REACTION:surprise]] (удивление) или [[REACTION:support]] (поддержка). "
+    "Можно оставить реакцию без текста, если человеку достаточно реакции и запроса нет. "
+    "Если реакция неуместна, не добавляй маркер. "
     "После лёгкой шутки, приветствия или радостной реакции "
     "можешь добавить отдельной последней строкой [[BUTTERS_STICKER]], если уместен "
     "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
@@ -104,8 +113,11 @@ class State:
         CREATE TABLE IF NOT EXISTS epochs(uid INTEGER PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS diagnostics(name TEXT PRIMARY KEY, result TEXT NOT NULL);
         """)
-        if "ack_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        if "ack_id" not in columns:
             self.db.execute("ALTER TABLE jobs ADD COLUMN ack_id INTEGER")
+        if "receipt_id" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN receipt_id INTEGER")
         self.db.execute("UPDATE jobs SET status='queued' WHERE status='awaiting_ack'")
         # A request interrupted mid-flight may have been delivered or charged. Never replay it.
         self.db.execute("UPDATE jobs SET status='uncertain' WHERE status='working'")
@@ -150,9 +162,17 @@ class State:
         with self.db:
             self.db.execute("UPDATE jobs SET ack_id=NULL WHERE uid=? AND id=?", (uid, jid))
 
+    def record_receipt(self, jid, message_id):
+        with self.db:
+            self.db.execute("UPDATE jobs SET receipt_id=? WHERE id=?", (message_id, jid))
+
+    def receipt_id(self, uid, jid):
+        row = self.db.execute("SELECT receipt_id FROM jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
+        return row[0] if row else None
+
     def finished_acks(self, uid):
         return self.db.execute(
-            "SELECT id FROM jobs WHERE uid=? AND ack_id IS NOT NULL "
+            "SELECT id FROM jobs WHERE uid=? AND (ack_id IS NOT NULL OR receipt_id IS NOT NULL) "
             "AND status IN ('done','cancelled','uncertain') ORDER BY id LIMIT 10", (uid,)
         ).fetchall()
 
@@ -212,16 +232,32 @@ class Helper:
             result = await self.telegram("sendMessage", {"chat_id":uid, "text":text[offset:offset+TELEGRAM_TEXT_CHUNK]})
         return result
 
-    async def acknowledge(self, uid, jid, reply_to):
+    async def set_reaction(self, uid, message_id, emoji):
+        reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
         try:
             await asyncio.wait_for(self.telegram("setMessageReaction", {
-                "chat_id": uid, "message_id": reply_to,
-                "reaction": [{"type": "emoji", "emoji": RECEIPT_EMOJI}],
+                "chat_id": uid, "message_id": message_id, "reaction": reaction,
             }), timeout=3)
+            return True
         except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
-            log.warning("Receipt reaction unavailable: %s", type(exc).__name__)
+            log.warning("Message reaction unavailable: %s", type(exc).__name__)
+            return False
+
+    async def acknowledge(self, uid, jid, reply_to):
+        try:
+            if await self.set_reaction(uid, reply_to, RECEIPT_EMOJI):
+                self.state.record_receipt(jid, reply_to)
         finally:
             self.state.record_ack(jid, None)
+
+    async def finish_receipt(self, uid, jid, emoji=None):
+        message_id = self.state.receipt_id(uid, jid)
+        if message_id is None:
+            return False
+        if await self.set_reaction(uid, message_id, emoji):
+            self.state.record_receipt(jid, None)
+            return True
+        return False
 
     async def remove_ack(self, uid, jid):
         message_id = self.state.ack_id(uid, jid)
@@ -239,6 +275,7 @@ class Helper:
     async def remove_finished_acks(self, uid):
         for (jid,) in self.state.finished_acks(uid):
             await self.remove_ack(uid, jid)
+            await self.finish_receipt(uid, jid)
 
     async def maybe_send_butters_sticker(self, uid, epoch):
         if random.randrange(4) != 0:
@@ -431,11 +468,19 @@ class Helper:
                 await self.say(uid, "Не удалось разобрать речь. Попробуй записать ещё раз или напиши текстом.")
                 return
             parts.insert(0, {"type": "input_text", "text": transcript[:20000]})
+            receipt_id = self.state.receipt_id(uid, jid)
+            if receipt_id is not None:
+                await self.set_reaction(uid, receipt_id, AUDIO_HEARD_EMOJI)
         history = self.state.history(uid)
         result = await self.response(history+[{"role":"user","content":parts}], image=cmd=="/image",uid=uid)
         if self.state.epoch(uid) != epoch:
             return
         answer, images = self.output(result)
+        reaction_match = REACTION_MARKER.search(answer)
+        reaction = CHAT_REACTIONS.get(reaction_match[1]) if reaction_match else None
+        if reaction is None and audio:
+            reaction = AUDIO_HEARD_EMOJI
+        answer = REACTION_MARKER.sub("", answer)
         sticker_requested = answer.rstrip().endswith(STICKER_MARKER)
         answer = answer.replace(STICKER_MARKER, "")
         draft, marker, final = answer.partition(RETAKE)
@@ -451,6 +496,9 @@ class Helper:
         if len(replies) > 3:
             replies[2:] = ["\n\n".join(replies[2:])]
         if not replies and not images:
+            if reaction_match and reaction_match[1] in CHAT_REACTIONS and await self.finish_receipt(uid, jid, reaction):
+                self.state.remember(uid, "user", parts)
+                return
             raise RuntimeError("Empty model response")
         # Store only this user's history. An uncertain delivery is not automatically replayed.
         self.state.remember(uid,"user",parts)
@@ -474,6 +522,8 @@ class Helper:
                     return
                 if index == 0:
                     await self.say(uid, reply[:TELEGRAM_TEXT_CHUNK])
+                    if self.state.epoch(uid) == epoch:
+                        await self.finish_receipt(uid, jid, reaction)
                     await self.remove_ack(uid, jid)
                     if len(reply) > TELEGRAM_TEXT_CHUNK and self.state.epoch(uid) == epoch:
                         await self.say(uid, reply[TELEGRAM_TEXT_CHUNK:])
@@ -491,6 +541,8 @@ class Helper:
             method, field = ("sendPhoto","photo") if photo else ("sendDocument","document")
             sent = await self.telegram(method, {"chat_id":str(uid)}, files={field:("image.png",raw,"image/png")})
             await self.remove_ack(uid, jid)
+            if not replies and self.state.epoch(uid) == epoch:
+                await self.finish_receipt(uid, jid, reaction)
             file_id = sent["photo"][-1]["file_id"] if photo else sent["document"]["file_id"]
             self.state.remember(uid,"user",[{"type":"input_text","text":"Предыдущее изображение, созданное по моему запросу:"},
                 {"type":"telegram_image","file_id":file_id,"mime":"image/png" if not photo else "image/jpeg"}])
@@ -514,6 +566,7 @@ class Helper:
                 with contextlib.suppress(Exception):
                     await self.say(uid,"Не получилось закончить ответ. Попробуй прислать запрос ещё раз. Если уже пришла часть ответа, уточни, что продолжить.")
             await self.remove_ack(uid, jid)
+            await self.finish_receipt(uid, jid)
             self.state.prune()
 
 
