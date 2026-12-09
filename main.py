@@ -9,12 +9,24 @@ import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.0"
+VERSION = "codex-relay-2.1"
+MAX_FILE_BYTES = 15 * 1024 * 1024
+AUDIO_EXTENSIONS = {
+    ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".oga", ".wav", ".webm",
+}
+AUDIO_MIME_EXTENSIONS = {
+    "audio/flac": ".flac", "audio/mpeg": ".mp3", "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a", "audio/m4a": ".m4a", "audio/x-m4a": ".m4a",
+    "audio/ogg": ".ogg", "audio/opus": ".ogg", "application/ogg": ".ogg",
+    "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/webm": ".webm",
+}
+TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
 OWNER = 222631244
 VIKA = 6771454813
 ALLOWED = frozenset({OWNER, VIKA})
@@ -31,7 +43,7 @@ SYSTEM = """Ты ИИ-помощница Вики. Ты не её отец и н
 В Telegram используй простой текст, понятные формулы без LaTeX-разметки.
 На личный вопрос к отцу объясни, что нужно написать ему лично."""
 ACK = "Задачу приняла, вернусь с ответом"
-INTRO = """Привет! Я ИИ-помощница. Можешь задать вопрос, прислать фото задания или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
+INTRO = """Привет! Я ИИ-помощница. Можешь задать вопрос, прислать фото задания, записать голосовое или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
 У меня нет доступа к данным папы и его перепискам. Каждый из вас общается со мной отдельно.
 /new — начать новый разговор
 /stop — отменить мои текущие задачи
@@ -115,7 +127,6 @@ class Helper:
     def __init__(self, state, client):
         self.state, self.client = state, client
         self.token = os.environ["TELEGRAM_BOT_TOKEN"]
-        self.key = ""
         self.secret = os.environ["WEBHOOK_SECRET"]
         self.url = os.environ["PUBLIC_URL"].rstrip("/")
         self.ready = False
@@ -157,14 +168,47 @@ class Helper:
                 log.warning("Webhook check failed: %s",type(exc).__name__)
 
     async def download(self, file_id, mime):
-        f = await self.telegram("getFile", {"file_id":file_id})
-        if f.get("file_size", 0) > 15*1024*1024:
-            raise ValueError("Файл слишком большой. Пришли изображение до 15 МБ.")
-        path = f["file_path"]
-        response = await self.client.get("https://api.telegram.org/file/bot"+self.token+"/"+path)
-        if response.status_code != 200 or len(response.content) > 15*1024*1024:
-            raise ValueError("Не удалось прочитать файл. Пришли его ещё раз как фото.")
-        return response.content
+        audio = mime.startswith("audio/")
+        file = await self.telegram("getFile", {"file_id": file_id})
+        limit_message = ("Пришли аудио до 15 МБ." if audio
+                         else "Файл слишком большой. Пришли изображение до 15 МБ.")
+        if file.get("file_size", 0) > MAX_FILE_BYTES:
+            raise ValueError(limit_message)
+        path = file["file_path"]
+        data = bytearray()
+        async with self.client.stream("GET", "https://api.telegram.org/file/bot"+self.token+"/"+path) as response:
+            if response.status_code != 200:
+                raise ValueError("Не удалось скачать файл из Telegram.")
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > MAX_FILE_BYTES:
+                    raise ValueError(limit_message)
+                data.extend(chunk)
+        return bytes(data)
+
+    async def transcribe(self, audio, is_voice, uid, epoch):
+        key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("Audio transcription unavailable")
+        mime = audio.get("mime_type") or ("audio/ogg" if is_voice else "application/octet-stream")
+        extension = PurePosixPath(audio.get("file_name") or "").suffix.lower()
+        if extension not in AUDIO_EXTENSIONS:
+            extension = AUDIO_MIME_EXTENSIONS.get(mime)
+        if extension is None:
+            raise ValueError("Unsupported audio format")
+        if extension == ".oga":
+            extension = ".ogg"
+        raw = await self.download(audio["file_id"], "audio/telegram")
+        if self.state.epoch(uid) != epoch:
+            return ""
+        response = await self.client.post(
+            TRANSCRIPTION_URL,
+            headers={"Authorization": "Bearer " + key},
+            data={"model": "gpt-transcribe"},
+            files={"file": ("message" + extension, raw)},
+            timeout=90,
+        )
+        response.raise_for_status()
+        return response.json()["text"].strip()
 
     async def hydrate(self, messages):
         result = []
@@ -228,8 +272,15 @@ class Helper:
         if cmd in {"/stop","/new"}:
             return  # handled immediately by webhook, even while a model is busy
         parts = []
-        if m.get("voice"):
-            await self.say(uid,"В этом режиме пока пришли текст или фотографию задания. Голосовые ещё не подключены.")
+        document = m.get("document") or {}
+        audio = m.get("voice") or m.get("audio")
+        document_mime = document.get("mime_type") or ""
+        document_extension = PurePosixPath(document.get("file_name") or "").suffix.lower()
+        if not audio and (document_mime.startswith("audio/")
+                          or document_extension in AUDIO_EXTENSIONS - {".mp4", ".webm"}):
+            audio = document
+        if audio and (audio.get("file_size") or 0) > MAX_FILE_BYTES:
+            await self.say(uid, "Пришли аудио до 15 МБ.")
             return
         if text:
             parts.append({"type":"input_text","text":text[:20000]})
@@ -238,7 +289,7 @@ class Helper:
         elif m.get("document") and m["document"].get("mime_type") in {"image/jpeg","image/png","image/webp"}:
             d = m["document"]
             parts.append({"type":"telegram_image","file_id":d["file_id"],"mime":d["mime_type"]})
-        if not parts:
+        if not parts and not audio:
             await self.say(uid,"Пришли текст, голосовое сообщение или изображение задания.")
             return
         await self.say(uid, ACK)
@@ -246,6 +297,22 @@ class Helper:
             await self.telegram("sendChatAction", {"chat_id":uid,"action":"typing"})
         except RuntimeError:
             pass
+        if audio:
+            try:
+                if self.state.epoch(uid) != epoch:
+                    return
+                transcript = await self.transcribe(audio, bool(m.get("voice")), uid, epoch)
+            except Exception as exc:
+                log.warning("Transcription failed: %s", type(exc).__name__)
+                if self.state.epoch(uid) == epoch:
+                    await self.say(uid, "Не удалось распознать аудио. Попробуй прислать его ещё раз или напиши текстом.")
+                return
+            if self.state.epoch(uid) != epoch:
+                return
+            if not transcript:
+                await self.say(uid, "Не удалось разобрать речь. Попробуй записать ещё раз или напиши текстом.")
+                return
+            parts.insert(0, {"type": "input_text", "text": transcript[:20000]})
         history = self.state.history(uid)
         result = await self.response(history+[{"role":"user","content":parts}], image=cmd=="/image",uid=uid)
         if self.state.epoch(uid) != epoch:

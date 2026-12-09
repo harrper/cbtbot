@@ -65,6 +65,90 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Ответ: 7",json.dumps(state.history(OWNER)))
         state.db.close()
 
+class AudioTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = State(":memory:")
+        self.addCleanup(self.state.db.close)
+        self.helper = Helper.__new__(Helper)
+        self.helper.state = self.state
+        self.helper.download = AsyncMock(return_value=b"audio bytes")
+        self.helper.say = AsyncMock()
+        self.helper.telegram = AsyncMock()
+        self.helper.response = AsyncMock(return_value={
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Четыре."}]}]
+        })
+
+    async def test_supported_audio_reaches_only_senders_conversation(self):
+        from unittest.mock import patch
+
+        self.state.remember(OWNER, "user", [{"type": "input_text", "text": "owner only"}])
+        for kind in ("voice", "audio", "document"):
+            with self.subTest(kind=kind):
+                self.helper.response.reset_mock()
+                self.helper.say.reset_mock()
+                message = update(text="")["message"]
+                message[kind] = {"file_id": kind, "mime_type": "audio/ogg"}
+                with patch.object(self.helper, "transcribe", return_value="Сколько будет два плюс два?") as transcribe:
+                    await self.helper.process(1, message)
+                messages = self.helper.response.await_args.args[0]
+                self.assertEqual(messages[-1]["content"], [
+                    {"type": "input_text", "text": "Сколько будет два плюс два?"}
+                ])
+                self.assertNotIn("owner only", json.dumps(messages))
+                self.assertEqual(self.helper.response.await_args.kwargs["uid"], VIKA)
+                transcribe.assert_awaited_once_with(message[kind], kind == "voice", VIKA, 0)
+                self.assertEqual(self.helper.say.await_args.args, (VIKA, "Четыре."))
+
+    async def test_audio_too_large_is_rejected_before_download(self):
+        message = update(text="")["message"]
+        message["voice"] = {"file_id": "voice", "file_size": 16 * 1024 * 1024}
+        await self.helper.process(1, message)
+        self.helper.download.assert_not_awaited()
+        self.helper.response.assert_not_awaited()
+
+    async def test_empty_and_cancelled_transcripts_never_reach_codex(self):
+        from unittest.mock import patch
+
+        message = update(text="")["message"]
+        message["voice"] = {"file_id": "voice"}
+        with patch.object(self.helper, "transcribe", return_value=""):
+            await self.helper.process(1, message)
+        self.assertIn("Не удалось разобрать речь", self.helper.say.await_args.args[1])
+        self.helper.say.reset_mock()
+
+        async def cancel_during_download(*args):
+            self.state.cancel(VIKA)
+            return b"audio bytes"
+
+        self.helper.download.side_effect = cancel_during_download
+        import os
+        self.helper.client = AsyncMock()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            await self.helper.process(2, message)
+        self.helper.client.post.assert_not_awaited()
+        self.helper.response.assert_not_awaited()
+        self.helper.say.assert_awaited_once()
+
+    async def test_openai_request_preserves_voice_format_and_returns_text(self):
+        import os
+        import httpx
+        from unittest.mock import patch
+
+        def handle(request):
+            self.assertEqual(str(request.url), "https://api.openai.com/v1/audio/transcriptions")
+            self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+            self.assertIn(b'name="model"\r\n\r\ngpt-transcribe', request.content)
+            self.assertIn(b'filename="message.ogg"', request.content)
+            self.assertIn(b"audio bytes", request.content)
+            return httpx.Response(200, json={"text": " Два плюс два. "})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            self.helper.client = client
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+                result = await self.helper.transcribe({"file_id": "voice"}, True, VIKA, 0)
+        self.assertEqual(result, "Два плюс два.")
+
+
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_forgery_and_unknown_user(self):
         import httpx
