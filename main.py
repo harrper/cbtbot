@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -15,7 +16,19 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.1"
+VERSION = "codex-relay-2.2"
+BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
+STICKER_MARKER = "[[BUTTERS_STICKER]]"
+BUTTERS_STYLE = (
+    "Для этого ответа возьми манеру Баттерса из South Park: говори тепло, искренне "
+    "и немного застенчиво, с мягким простодушным юмором. Иногда уместно короткое "
+    "«ой, ну надо же!». Используй язык собеседника и сохраняй точность и ясность "
+    "ответа. На серьёзные или личные темы отвечай спокойно, без шуток. "
+    "Ты всё ещё ИИ-помощник. После лёгкой шутки, приветствия или радостной реакции "
+    "можешь добавить отдельной последней строкой [[BUTTERS_STICKER]], если уместен "
+    "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
+)
+STICKER_COOLDOWN_SECONDS = 30 * 60
 MAX_FILE_BYTES = 15 * 1024 * 1024
 AUDIO_EXTENSIONS = {
     ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".oga", ".wav", ".webm",
@@ -130,6 +143,9 @@ class Helper:
         self.secret = os.environ["WEBHOOK_SECRET"]
         self.url = os.environ["PUBLIC_URL"].rstrip("/")
         self.ready = False
+        self.butters_stickers = ()
+        self.last_sticker_at = {}
+        self.sticker_lock = asyncio.Lock()
 
     async def telegram(self, method, data=None, files=None):
         response = await self.client.post("https://api.telegram.org/bot" + self.token + "/" + method,
@@ -146,6 +162,29 @@ class Helper:
         for offset in range(0, len(text), 3900):
             result = await self.telegram("sendMessage", {"chat_id":uid, "text":text[offset:offset+3900]})
         return result
+
+    async def maybe_send_butters_sticker(self, uid, epoch):
+        if random.randrange(4) != 0:
+            return
+        now = time.monotonic()
+        last = self.last_sticker_at.get(uid)
+        if last is not None and now - last < STICKER_COOLDOWN_SECONDS:
+            return
+        try:
+            async with self.sticker_lock:
+                if not self.butters_stickers:
+                    pack = await self.telegram("getStickerSet", {"name": BUTTERS_STICKER_PACK})
+                    self.butters_stickers = tuple(
+                        sticker["file_id"] for sticker in pack["stickers"]
+                        if sticker.get("emoji") not in {"💋", "🐶"}
+                    )
+            if self.butters_stickers and self.state.epoch(uid) == epoch:
+                await self.telegram("sendSticker", {
+                    "chat_id": uid, "sticker": random.choice(self.butters_stickers)
+                })
+                self.last_sticker_at[uid] = time.monotonic()
+        except (RuntimeError, ValueError, KeyError, httpx.HTTPError) as exc:
+            log.warning("Butters sticker unavailable: %s", type(exc).__name__)
 
     async def setup(self):
         await self.telegram("setWebhook", {"url":self.url+"/telegram/webhook",
@@ -234,6 +273,7 @@ class Helper:
                 inputs.append({"type":"text","text":part["text"]})
             elif part.get("type") == "input_image":
                 inputs.append({"type":"image","url":part["image_url"]})
+        inputs.insert(0, {"type": "text", "text": BUTTERS_STYLE})
         result = await broker.request(uid,inputs,self.state.epoch(uid))
         output = []
         if result.get("text"):
@@ -318,6 +358,8 @@ class Helper:
         if self.state.epoch(uid) != epoch:
             return
         answer, images = self.output(result)
+        sticker_requested = answer.rstrip().endswith(STICKER_MARKER)
+        answer = answer.replace(STICKER_MARKER, "").strip()
         if not answer and not images:
             raise RuntimeError("Empty model response")
         # Store only this user's history. An uncertain delivery is not automatically replayed.
@@ -325,6 +367,8 @@ class Helper:
         if answer:
             await self.say(uid,answer)
             self.state.remember(uid,"assistant",[{"type":"output_text","text":answer[:16000]}])
+            if sticker_requested and not images and self.state.epoch(uid) == epoch:
+                await self.maybe_send_butters_sticker(uid, epoch)
         for raw in images[:2]:
             if self.state.epoch(uid) != epoch:
                 return
