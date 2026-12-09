@@ -16,7 +16,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.3"
+VERSION = "codex-relay-2.4"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
 BUTTERS_STYLE = (
@@ -30,6 +30,7 @@ BUTTERS_STYLE = (
     "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
 )
 STICKER_COOLDOWN_SECONDS = 30 * 60
+TELEGRAM_TEXT_CHUNK = 3900
 MAX_FILE_BYTES = 15 * 1024 * 1024
 AUDIO_EXTENSIONS = {
     ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".oga", ".wav", ".webm",
@@ -56,7 +57,32 @@ SYSTEM = """Ты ИИ-помощник для личного чата. Ты не
 Не утверждай, что картинка создана, пока инструмент не вернул результат.
 В Telegram используй простой текст, понятные формулы без LaTeX-разметки.
 На личный вопрос к отцу объясни, что нужно написать ему лично."""
-ACK = "Понял, дай-ка секунду!"
+ACKNOWLEDGMENTS = (
+    "Понял, дай-ка секунду!",
+    "Ага, я услышал!",
+    "Ой, секундочку, я разберусь!",
+    "Угу, я уже гляжу.",
+    "Понял! Сейчас поразмыслю.",
+    "Так-так, сейчас посмотрю.",
+    "Ага, взялся!",
+    "Услышал тебя! Дай-ка подумать.",
+    "Ой, дай-ка я гляну.",
+    "Ага, сообщение у меня.",
+    "М-м, сейчас прикину.",
+    "Хорошо, я уже занялся.",
+    "Понял тебя! Сейчас соображу.",
+    "Угу, дай-ка минутку.",
+    "Ага, я тут. Сейчас разберусь.",
+    "Так, я на связи!",
+    "Понял, сейчас погляжу.",
+    "Секундочку, я уже думаю.",
+    "Ага! Давай-ка посмотрим.",
+    "Угу, услышал. Берусь!",
+    "Ой, я тут, я уже смотрю!",
+    "Понял! Подумаю, как лучше ответить.",
+    "Дай-ка я с этим разберусь.",
+    "Ага, уже взялся за дело.",
+)
 INTRO = """Ой, привет! Я ИИ-помощник. Можешь задать вопрос, прислать фото задания, записать голосовое или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
 У меня нет доступа к данным папы и его перепискам. Каждый из вас общается со мной отдельно.
 /new — начать новый разговор
@@ -88,22 +114,29 @@ class State:
         CREATE TABLE IF NOT EXISTS epochs(uid INTEGER PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS diagnostics(name TEXT PRIMARY KEY, result TEXT NOT NULL);
         """)
+        if "ack_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN ack_id INTEGER")
+        self.db.execute("UPDATE jobs SET status='queued' WHERE status='awaiting_ack'")
         # A request interrupted mid-flight may have been delivered or charged. Never replay it.
         self.db.execute("UPDATE jobs SET status='uncertain' WHERE status='working'")
         self.db.commit()
 
-    def add(self, update):
+    def add(self, update, *, acknowledge=False):
         m = update.get("message", {})
         if not authorized(m) or not isinstance(update.get("update_id"), int):
             return False
         with self.db:
-            cur = self.db.execute("INSERT OR IGNORE INTO jobs(id,uid,payload,created) VALUES(?,?,?,?)",
-                (update["update_id"], m["from"]["id"], json.dumps(m), time.time()))
+            cur = self.db.execute("INSERT OR IGNORE INTO jobs(id,uid,payload,created,status) VALUES(?,?,?,?,?)",
+                (update["update_id"], m["from"]["id"], json.dumps(m), time.time(),
+                 "awaiting_ack" if acknowledge else "queued"))
         return cur.rowcount == 1
 
     def next(self, uid):
-        row = self.db.execute("SELECT id,payload FROM jobs WHERE uid=? AND status='queued' ORDER BY id LIMIT 1", (uid,)).fetchone()
-        if row:
+        row = self.db.execute(
+            "SELECT id,payload,status FROM jobs WHERE uid=? AND status IN ('queued','awaiting_ack') "
+            "ORDER BY id LIMIT 1", (uid,)
+        ).fetchone()
+        if row and row[2] == "queued":
             self.finish(row[0], "working")
             return row[0], json.loads(row[1])
         return None
@@ -112,6 +145,27 @@ class State:
         with self.db:
             self.db.execute("UPDATE jobs SET status=? WHERE id=?", (status, jid))
 
+    def record_ack(self, jid, message_id):
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET ack_id=?, status=CASE WHEN status='awaiting_ack' THEN 'queued' ELSE status END "
+                "WHERE id=?", (message_id, jid)
+            )
+
+    def ack_id(self, uid, jid):
+        row = self.db.execute("SELECT ack_id FROM jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
+        return row[0] if row else None
+
+    def forget_ack(self, uid, jid):
+        with self.db:
+            self.db.execute("UPDATE jobs SET ack_id=NULL WHERE uid=? AND id=?", (uid, jid))
+
+    def finished_acks(self, uid):
+        return self.db.execute(
+            "SELECT id FROM jobs WHERE uid=? AND ack_id IS NOT NULL "
+            "AND status IN ('done','cancelled','uncertain') ORDER BY id LIMIT 10", (uid,)
+        ).fetchall()
+
     def epoch(self, uid):
         row = self.db.execute("SELECT value FROM epochs WHERE uid=?", (uid,)).fetchone()
         return row[0] if row else 0
@@ -119,7 +173,7 @@ class State:
     def cancel(self, uid, clear=False):
         with self.db:
             self.db.execute("INSERT INTO epochs VALUES(?,1) ON CONFLICT(uid) DO UPDATE SET value=value+1", (uid,))
-            self.db.execute("UPDATE jobs SET status='cancelled' WHERE uid=? AND status IN ('queued','working')", (uid,))
+            self.db.execute("UPDATE jobs SET status='cancelled' WHERE uid=? AND status IN ('awaiting_ack','queued','working')", (uid,))
             if clear:
                 self.db.execute("DELETE FROM history WHERE uid=?", (uid,))
 
@@ -134,7 +188,7 @@ class State:
 
     def prune(self):
         with self.db:
-            self.db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued','working')", (time.time()-7*86400,))
+            self.db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('awaiting_ack','queued','working')", (time.time()-7*86400,))
 
 
 class Helper:
@@ -147,11 +201,16 @@ class Helper:
         self.butters_stickers = ()
         self.last_sticker_at = {}
         self.sticker_lock = asyncio.Lock()
+        self.latest_acknowledgment = {}
 
     async def telegram(self, method, data=None, files=None):
         response = await self.client.post("https://api.telegram.org/bot" + self.token + "/" + method,
             json=data if files is None else None, data=data if files else None, files=files)
         if response.status_code != 200:
+            if method == "deleteMessage" and response.status_code == 400:
+                description = response.json().get("description", "").lower()
+                if "message to delete not found" in description or "message can't be deleted" in description:
+                    return False
             raise RuntimeError("Telegram status " + str(response.status_code))
         body = response.json()
         if not body.get("ok"):
@@ -160,9 +219,42 @@ class Helper:
 
     async def say(self, uid, text):
         result = None
-        for offset in range(0, len(text), 3900):
-            result = await self.telegram("sendMessage", {"chat_id":uid, "text":text[offset:offset+3900]})
+        for offset in range(0, len(text), TELEGRAM_TEXT_CHUNK):
+            result = await self.telegram("sendMessage", {"chat_id":uid, "text":text[offset:offset+TELEGRAM_TEXT_CHUNK]})
         return result
+
+    async def acknowledge(self, uid, jid, reply_to):
+        message_id = None
+        try:
+            previous = self.latest_acknowledgment.get(uid)
+            line = random.choice([line for line in ACKNOWLEDGMENTS if line != previous])
+            self.latest_acknowledgment[uid] = line
+            result = await asyncio.wait_for(self.telegram("sendMessage", {
+                "chat_id": uid, "text": line,
+                "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True},
+            }), timeout=3)
+            message_id = result["message_id"]
+        except (RuntimeError, ValueError, KeyError, TimeoutError, httpx.HTTPError) as exc:
+            log.warning("Acknowledgment unavailable: %s", type(exc).__name__)
+        finally:
+            self.state.record_ack(jid, message_id)
+
+    async def remove_ack(self, uid, jid):
+        message_id = self.state.ack_id(uid, jid)
+        if message_id is None:
+            return
+        try:
+            await asyncio.wait_for(self.telegram("deleteMessage", {
+                "chat_id": uid, "message_id": message_id,
+            }), timeout=3)
+        except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+            log.warning("Acknowledgment cleanup failed: %s", type(exc).__name__)
+        else:
+            self.state.forget_ack(uid, jid)
+
+    async def remove_finished_acks(self, uid):
+        for (jid,) in self.state.finished_acks(uid):
+            await self.remove_ack(uid, jid)
 
     async def maybe_send_butters_sticker(self, uid, epoch):
         if random.randrange(4) != 0:
@@ -198,6 +290,8 @@ class Helper:
         while True:
             await asyncio.sleep(30)
             try:
+                for uid in ALLOWED:
+                    await self.remove_finished_acks(uid)
                 info = await self.telegram("getWebhookInfo")
                 if info.get("url") != self.url+"/telegram/webhook":
                     log.warning("Webhook changed externally; restoring")
@@ -333,7 +427,6 @@ class Helper:
         if not parts and not audio:
             await self.say(uid,"Пришли текст, голосовое сообщение или изображение задания.")
             return
-        await self.say(uid, ACK)
         try:
             await self.telegram("sendChatAction", {"chat_id":uid,"action":"typing"})
         except RuntimeError:
@@ -366,7 +459,10 @@ class Helper:
         # Store only this user's history. An uncertain delivery is not automatically replayed.
         self.state.remember(uid,"user",parts)
         if answer:
-            await self.say(uid,answer)
+            await self.say(uid, answer[:TELEGRAM_TEXT_CHUNK])
+            await self.remove_ack(uid, jid)
+            if len(answer) > TELEGRAM_TEXT_CHUNK:
+                await self.say(uid, answer[TELEGRAM_TEXT_CHUNK:])
             self.state.remember(uid,"assistant",[{"type":"output_text","text":answer[:16000]}])
             if sticker_requested and not images and self.state.epoch(uid) == epoch:
                 await self.maybe_send_butters_sticker(uid, epoch)
@@ -376,6 +472,7 @@ class Helper:
             photo = len(raw) < 9*1024*1024
             method, field = ("sendPhoto","photo") if photo else ("sendDocument","document")
             sent = await self.telegram(method, {"chat_id":str(uid)}, files={field:("image.png",raw,"image/png")})
+            await self.remove_ack(uid, jid)
             file_id = sent["photo"][-1]["file_id"] if photo else sent["document"]["file_id"]
             self.state.remember(uid,"user",[{"type":"input_text","text":"Предыдущее изображение, созданное по моему запросу:"},
                 {"type":"telegram_image","file_id":file_id,"mime":"image/png" if not photo else "image/jpeg"}])
@@ -398,6 +495,7 @@ class Helper:
                 # Do not echo provider errors, paths, prompts, tokens or other user data.
                 with contextlib.suppress(Exception):
                     await self.say(uid,"Не получилось закончить ответ. Попробуй прислать запрос ещё раз. Если уже пришла часть ответа, уточни, что продолжить.")
+            await self.remove_ack(uid, jid)
             self.state.prune()
 
 
@@ -445,14 +543,20 @@ async def webhook(request: Request):
     m = update.get("message",{})
     if not authorized(m):
         return {"ok":True}
-    fresh = helper.state.add(update)
-    text = m.get("text","")
+    text = m.get("text") or ""
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-    if fresh and cmd in {"/new","/stop"}:
-        uid = m["from"]["id"]
+    acknowledge = cmd not in {"/new", "/stop", "/start", "/help"}
+    fresh = helper.state.add(update, acknowledge=acknowledge)
+    if not fresh:
+        return {"ok": True}
+    uid = m["from"]["id"]
+    if cmd in {"/new","/stop"}:
         helper.state.cancel(uid,clear=cmd=="/new")
         await broker.cancel(uid,reset=cmd=="/new")
         await helper.say(uid,"Начинаем новый разговор." if cmd=="/new" else "Задачи отменены. Напиши, когда понадобится помощь.")
+        await helper.remove_finished_acks(uid)
+    elif acknowledge:
+        await helper.acknowledge(uid, update["update_id"], m["message_id"])
     return {"ok":True}
 
 

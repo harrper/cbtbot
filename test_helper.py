@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock
 from fastapi.testclient import TestClient
-from main import ALLOWED, BUTTERS_STYLE, OWNER, VIKA, State, authorized, Helper, app
+from main import ACKNOWLEDGMENTS, ALLOWED, BUTTERS_STYLE, OWNER, VIKA, State, authorized, Helper, app
 
 def update(uid=VIKA, number=1, text="hello", chat_type="private"):
     return {"update_id":number,"message":{"message_id":number,"text":text,"from":{"id":uid},"chat":{"id":uid,"type":chat_type}}}
@@ -55,13 +55,25 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         async def response(messages,image=False,**kwargs):
             events.append(("model",VIKA,json.dumps(messages)))
             return {"output":[{"type":"message","content":[{"type":"output_text","text":"Ответ: 7"}]}]}
-        helper.say=say;helper.response=response;helper.telegram=AsyncMock()
-        await helper.process(1,update()["message"])
-        self.assertEqual(events[0],("say",VIKA,"Понял, дай-ка секунду!"))
+        async def telegram(method, data):
+            events.append((method, data))
+            return {"message_id": 41} if method == "sendMessage" else True
+        helper.say=say;helper.response=response;helper.telegram=telegram
+        helper.latest_acknowledgment={}
+        state.add(update(), acknowledge=True)
+        self.assertIsNone(state.next(VIKA))
+        await helper.acknowledge(VIKA, 1, 1)
+        jid, message = state.next(VIKA)
+        await helper.process(jid, message)
+        self.assertEqual(events[0][0], "sendMessage")
+        self.assertIn(events[0][1]["text"], ACKNOWLEDGMENTS)
+        self.assertEqual(events[0][1]["reply_parameters"]["message_id"], 1)
         model=next(e[2] for e in events if e[0]=="model")
         self.assertNotIn("OWNER PRIVATE CANARY",model)
         self.assertIn("VIKA OWN CONTEXT",model)
-        self.assertEqual(events[-1],("say",VIKA,"Ответ: 7"))
+        self.assertEqual(events[-2],("say",VIKA,"Ответ: 7"))
+        self.assertEqual(events[-1],("deleteMessage", {"chat_id":VIKA, "message_id":41}))
+        self.assertIsNone(state.ack_id(VIKA, 1))
         self.assertNotIn("Ответ: 7",json.dumps(state.history(OWNER)))
         state.db.close()
 
@@ -127,7 +139,7 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
             await self.helper.process(2, message)
         self.helper.client.post.assert_not_awaited()
         self.helper.response.assert_not_awaited()
-        self.helper.say.assert_awaited_once()
+        self.helper.say.assert_not_awaited()
 
     async def test_openai_request_preserves_voice_format_and_returns_text(self):
         import os
@@ -179,6 +191,36 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("getStickerSet", {"name": BUTTERS_STICKER_PACK}), commands)
         self.assertEqual([call for call in commands if call[0] == "sendSticker"],
                          [("sendSticker", {"chat_id": VIKA, "sticker": "butters"})])
+
+
+class AcknowledgmentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = State(":memory:")
+        self.addCleanup(self.state.db.close)
+        self.helper = Helper.__new__(Helper)
+        self.helper.state = self.state
+        self.helper.latest_acknowledgment = {}
+
+    async def test_placeholders_are_distinct_and_cancelled_jobs_stay_cancelled(self):
+        self.helper.telegram = AsyncMock(side_effect=[{"message_id": 41}, {"message_id": 42}, True, True])
+        self.state.add(update(number=1), acknowledge=True)
+        self.state.add(update(number=2), acknowledge=True)
+        await self.helper.acknowledge(VIKA, 1, 1)
+        self.state.cancel(VIKA)
+        await self.helper.acknowledge(VIKA, 2, 2)
+        self.assertIsNone(self.state.next(VIKA))
+        await self.helper.remove_finished_acks(VIKA)
+        calls = self.helper.telegram.await_args_list
+        self.assertNotEqual(calls[0].args[1]["text"], calls[1].args[1]["text"])
+        self.assertEqual([call.args[1]["message_id"] for call in calls[2:]], [41, 42])
+        self.assertEqual(self.state.finished_acks(VIKA), [])
+
+    async def test_ack_failure_still_releases_job(self):
+        self.helper.telegram = AsyncMock(side_effect=RuntimeError("Telegram unavailable"))
+        self.state.add(update(), acknowledge=True)
+        await self.helper.acknowledge(VIKA, 1, 1)
+        self.assertEqual(self.state.next(VIKA)[0], 1)
+        self.assertIsNone(self.state.ack_id(VIKA, 1))
 
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
