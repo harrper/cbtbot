@@ -17,10 +17,12 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.6"
+VERSION = "codex-relay-2.7"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
 REPLY_BREAK = "[[NEXT_MESSAGE]]"
+RETAKE = "[[RETAKE]]"
+RECEIPT_EMOJI = "👀"
 BUTTERS_STYLE = (
     "Для этого ответа возьми манеру Баттерса из South Park: говори тепло, искренне "
     "и немного застенчиво, с мягким простодушным юмором. Иногда уместно короткое "
@@ -35,6 +37,10 @@ BUTTERS_STYLE = (
     "В ответе используй свои слова. Разделитель нужен только между отдельными "
     "сообщениями. Одной короткой реплики достаточно, если больше сказать нечего. "
     "Связное объяснение или решение задачи оставляй целиком. "
+    "В редкой шутливой реплике, где Баттерс передумал, можно начать с короткого "
+    f"шуточного черновика и отделить его от полноценного ответа строкой {RETAKE}. "
+    "Полноценный ответ должен работать и без черновика. Для заданий и личных тем "
+    "этот приём не используй. "
     "После лёгкой шутки, приветствия или радостной реакции "
     "можешь добавить отдельной последней строкой [[BUTTERS_STICKER]], если уместен "
     "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
@@ -67,20 +73,6 @@ SYSTEM = """Ты ИИ-помощник для личного чата. Ты не
 Не утверждай, что картинка создана, пока инструмент не вернул результат.
 В Telegram используй простой текст, понятные формулы без LaTeX-разметки.
 На личный вопрос к отцу объясни, что нужно написать ему лично."""
-ACKNOWLEDGMENTS = (
-    "Ага!",
-    "Угу.",
-    "Окей!",
-    "Ща.",
-    "Понял!",
-    "Ага, понял.",
-    "Угу, услышал.",
-    "О, вижу!",
-    "Ой, ага!",
-    "М-м, угу.",
-    "Так, ага.",
-    "Окей, понял.",
-)
 INTRO = """Ой, привет! Я ИИ-помощник. Можешь задать вопрос, прислать фото задания, записать голосовое или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
 У меня нет доступа к данным папы и его перепискам. Каждый из вас общается со мной отдельно.
 /new — начать новый разговор
@@ -199,7 +191,6 @@ class Helper:
         self.butters_stickers = ()
         self.last_sticker_at = {}
         self.sticker_lock = asyncio.Lock()
-        self.latest_acknowledgment = {}
 
     async def telegram(self, method, data=None, files=None):
         response = await self.client.post("https://api.telegram.org/bot" + self.token + "/" + method,
@@ -222,20 +213,15 @@ class Helper:
         return result
 
     async def acknowledge(self, uid, jid, reply_to):
-        message_id = None
         try:
-            previous = self.latest_acknowledgment.get(uid)
-            line = random.choice([line for line in ACKNOWLEDGMENTS if line != previous])
-            self.latest_acknowledgment[uid] = line
-            result = await asyncio.wait_for(self.telegram("sendMessage", {
-                "chat_id": uid, "text": line,
-                "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True},
+            await asyncio.wait_for(self.telegram("setMessageReaction", {
+                "chat_id": uid, "message_id": reply_to,
+                "reaction": [{"type": "emoji", "emoji": RECEIPT_EMOJI}],
             }), timeout=3)
-            message_id = result["message_id"]
-        except (RuntimeError, ValueError, KeyError, TimeoutError, httpx.HTTPError) as exc:
-            log.warning("Acknowledgment unavailable: %s", type(exc).__name__)
+        except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+            log.warning("Receipt reaction unavailable: %s", type(exc).__name__)
         finally:
-            self.state.record_ack(jid, message_id)
+            self.state.record_ack(jid, None)
 
     async def remove_ack(self, uid, jid):
         message_id = self.state.ack_id(uid, jid)
@@ -452,6 +438,13 @@ class Helper:
         answer, images = self.output(result)
         sticker_requested = answer.rstrip().endswith(STICKER_MARKER)
         answer = answer.replace(STICKER_MARKER, "")
+        draft, marker, final = answer.partition(RETAKE)
+        if marker and final.strip():
+            answer = final.replace(RETAKE, "")
+            draft = draft.strip()
+        else:
+            answer = answer.replace(RETAKE, "")
+            draft = ""
         sections = re.split(r"(?m)^[ \t]*" + re.escape(REPLY_BREAK) + r"[ \t]*$", answer)
         replies = [section.replace(REPLY_BREAK, "").strip() for section in sections]
         replies = [reply for reply in replies if reply]
@@ -462,7 +455,21 @@ class Helper:
         # Store only this user's history. An uncertain delivery is not automatically replayed.
         self.state.remember(uid,"user",parts)
         if replies:
+            if (not images and 0 < len(draft) <= 100 and "\n" not in draft
+                    and REPLY_BREAK not in draft and random.randrange(5) == 0):
+                await self.remove_ack(uid, jid)
+                if self.state.epoch(uid) != epoch:
+                    return
+                try:
+                    sent_draft = await self.say(uid, draft)
+                    self.state.record_ack(jid, sent_draft["message_id"])
+                except (RuntimeError, KeyError, TypeError, httpx.HTTPError) as exc:
+                    log.warning("Retake draft unavailable: %s", type(exc).__name__)
+                else:
+                    await asyncio.sleep(random.uniform(.65, 1.15))
             for index, reply in enumerate(replies):
+                if index:
+                    await asyncio.sleep(random.uniform(.65, 1.35))
                 if self.state.epoch(uid) != epoch:
                     return
                 if index == 0:
