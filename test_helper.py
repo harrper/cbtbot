@@ -57,7 +57,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             return {"output":[{"type":"message","content":[{"type":"output_text","text":"Ответ: 7"}]}]}
         helper.say=say;helper.response=response;helper.telegram=AsyncMock()
         await helper.process(1,update()["message"])
-        self.assertEqual(events[0],("say",VIKA,"Задачу приняла, вернусь с ответом"))
+        self.assertEqual(events[0],("say",VIKA,"Понял, дай-ка секунду!"))
         model=next(e[2] for e in events if e[0]=="model")
         self.assertNotIn("OWNER PRIVATE CANARY",model)
         self.assertIn("VIKA OWN CONTEXT",model)
