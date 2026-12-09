@@ -243,33 +243,37 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
 class StickerTests(unittest.IsolatedAsyncioTestCase):
     async def test_sticker_only_after_reply_and_at_most_once_per_chat(self):
         from unittest.mock import patch
-        from main import BUTTERS_STICKER_PACK, STICKER_MARKER
+        from main import BUTTERS_STICKER_IDS, BUTTERS_STICKER_PACK
 
         state = State(":memory:")
         self.addCleanup(state.db.close)
         helper = Helper.__new__(Helper)
         helper.state = state
-        helper.butters_stickers = ()
+        helper.butters_stickers = None
         helper.last_sticker_at = {}
+        helper.last_sticker = {}
         helper.sticker_lock = asyncio.Lock()
         helper.say = AsyncMock()
         helper.telegram = AsyncMock(side_effect=[
-            None, {"stickers": [{"file_id": "butters", "emoji": "🌟"}]}, True, None
+            None, {"stickers": [
+                {"file_id": "butters-annoyed", "file_unique_id": BUTTERS_STICKER_IDS["annoyed"][0]},
+                {"file_id": "butters-happy", "file_unique_id": BUTTERS_STICKER_IDS["happy"][0]},
+            ]}, True, None
         ])
         helper.response = AsyncMock(return_value={
             "output": [{"type": "message", "content": [
-                {"type": "output_text", "text": "Ой, ну надо же!\n" + STICKER_MARKER}
+                {"type": "output_text", "text": "Эй, так нечестно!\n[[BUTTERS_STICKER:annoyed]]"}
             ]}]
         })
         with patch("main.random.randrange", return_value=0):
             await helper.process(1, update()["message"])
             await helper.process(2, update()["message"])
-        self.assertEqual(helper.say.await_args.args, (VIKA, "Ой, ну надо же!"))
-        self.assertNotIn(STICKER_MARKER, json.dumps(state.history(VIKA)))
+        self.assertEqual(helper.say.await_args.args, (VIKA, "Эй, так нечестно!"))
+        self.assertNotIn("BUTTERS_STICKER", json.dumps(state.history(VIKA)))
         commands = [call.args for call in helper.telegram.await_args_list]
         self.assertIn(("getStickerSet", {"name": BUTTERS_STICKER_PACK}), commands)
         self.assertEqual([call for call in commands if call[0] == "sendSticker"],
-                         [("sendSticker", {"chat_id": VIKA, "sticker": "butters"})])
+                         [("sendSticker", {"chat_id": VIKA, "sticker": "butters-annoyed"})])
 
 
 class AcknowledgmentTests(unittest.IsolatedAsyncioTestCase):

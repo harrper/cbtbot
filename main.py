@@ -17,9 +17,18 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.8"
+VERSION = "codex-relay-2.9"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
+STICKER_MARKERS = re.compile(r"\[\[BUTTERS_STICKER(?::([a-z]+))?\]\]")
+# Telegram file_unique_id values from the reviewed pack, grouped by the visible expression.
+BUTTERS_STICKER_IDS = {
+    "happy": ('AgADNhIAAnZ3QEs', 'AgADCBcAAucMOEs', 'AgADUxcAAvZVOUs', 'AgADog8AAkaGQUs', 'AgADVxAAAtCdQEs'),
+    "surprised": ('AgADLBYAAjZXOUs', 'AgAD4RYAAtfyQUs', 'AgADtxMAAqkWOUs', 'AgADExMAApL7QUs', 'AgADog8AAkaGQUs'),
+    "awkward": ('AgADhhIAAoWIQUs', 'AgADdRUAAtvzOUs', 'AgADhhEAAjPaQUs', 'AgADiRIAAjOZQUs', 'AgADOxMAAsxMQUs'),
+    "sad": ('AgADxREAAq8kQEs', 'AgADhRQAAj6wOEs', 'AgADFRcAAiNuOEs', 'AgADUhUAAqDlOUs', 'AgADsBkAAkTFOUs', 'AgADBREAAh3KQUs', 'AgADThAAAn7LQEs'),
+    "annoyed": ('AgADeBQAAuJxOEs', 'AgADIxYAAp6RQUs', 'AgADSRMAAneLQEs', 'AgADGhYAAnDqOEs', 'AgADmxEAAuPIQEs'),
+}
 REPLY_BREAK = "[[NEXT_MESSAGE]]"
 RETAKE = "[[RETAKE]]"
 RECEIPT_EMOJI = "👀"
@@ -50,9 +59,13 @@ BUTTERS_STYLE = (
     "[[REACTION:surprise]] (удивление) или [[REACTION:support]] (поддержка). "
     "Можно оставить реакцию без текста, если человеку достаточно реакции и запроса нет. "
     "Если реакция неуместна, не добавляй маркер. "
-    "После лёгкой шутки, приветствия или радостной реакции "
-    "можешь добавить отдельной последней строкой [[BUTTERS_STICKER]], если уместен "
-    "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
+    "Иногда дополни ответ стикером Баттерса. На отдельной строке в конце выбери "
+    "один маркер: [[BUTTERS_STICKER:happy]] — радость, "
+    "[[BUTTERS_STICKER:surprised]] — удивление, [[BUTTERS_STICKER:awkward]] — "
+    "смущение, [[BUTTERS_STICKER:sad]] — огорчение, "
+    "[[BUTTERS_STICKER:annoyed]] — шутливое раздражение или лёгкая обида. "
+    "Стикер передаёт твоё настроение. При личной беде, враждебной перепалке или "
+    "обычном решении задачи не добавляй стикер автоматически."
 )
 STICKER_COOLDOWN_SECONDS = 30 * 60
 TELEGRAM_TEXT_CHUNK = 3900
@@ -208,8 +221,9 @@ class Helper:
         self.secret = os.environ["WEBHOOK_SECRET"]
         self.url = os.environ["PUBLIC_URL"].rstrip("/")
         self.ready = False
-        self.butters_stickers = ()
+        self.butters_stickers = None
         self.last_sticker_at = {}
+        self.last_sticker = {}
         self.sticker_lock = asyncio.Lock()
 
     async def telegram(self, method, data=None, files=None):
@@ -277,7 +291,7 @@ class Helper:
             await self.remove_ack(uid, jid)
             await self.finish_receipt(uid, jid)
 
-    async def maybe_send_butters_sticker(self, uid, epoch):
+    async def maybe_send_butters_sticker(self, uid, epoch, mood):
         if random.randrange(4) != 0:
             return
         now = time.monotonic()
@@ -286,16 +300,19 @@ class Helper:
             return
         try:
             async with self.sticker_lock:
-                if not self.butters_stickers:
+                if self.butters_stickers is None:
                     pack = await self.telegram("getStickerSet", {"name": BUTTERS_STICKER_PACK})
-                    self.butters_stickers = tuple(
-                        sticker["file_id"] for sticker in pack["stickers"]
-                        if sticker.get("emoji") not in {"💋", "🐶"}
-                    )
-            if self.butters_stickers and self.state.epoch(uid) == epoch:
-                await self.telegram("sendSticker", {
-                    "chat_id": uid, "sticker": random.choice(self.butters_stickers)
-                })
+                    files = {sticker["file_unique_id"]: sticker["file_id"] for sticker in pack["stickers"]}
+                    self.butters_stickers = {
+                        name: [files[unique_id] for unique_id in unique_ids if unique_id in files]
+                        for name, unique_ids in BUTTERS_STICKER_IDS.items()
+                    }
+            candidates = self.butters_stickers.get(mood, [])
+            if candidates and self.state.epoch(uid) == epoch:
+                different = [sticker for sticker in candidates if sticker != self.last_sticker.get(uid)]
+                chosen = random.choice(different or candidates)
+                await self.telegram("sendSticker", {"chat_id": uid, "sticker": chosen})
+                self.last_sticker[uid] = chosen
                 self.last_sticker_at[uid] = time.monotonic()
         except (RuntimeError, ValueError, KeyError, httpx.HTTPError) as exc:
             log.warning("Butters sticker unavailable: %s", type(exc).__name__)
@@ -481,8 +498,9 @@ class Helper:
         if reaction is None and audio:
             reaction = AUDIO_HEARD_EMOJI
         answer = REACTION_MARKER.sub("", answer)
-        sticker_requested = answer.rstrip().endswith(STICKER_MARKER)
-        answer = answer.replace(STICKER_MARKER, "")
+        sticker_matches = list(STICKER_MARKERS.finditer(answer))
+        sticker_mood = (sticker_matches[-1][1] or "happy") if sticker_matches else None
+        answer = STICKER_MARKERS.sub("", answer)
         draft, marker, final = answer.partition(RETAKE)
         if marker and final.strip():
             answer = final.replace(RETAKE, "")
@@ -532,8 +550,8 @@ class Helper:
             if self.state.epoch(uid) != epoch:
                 return
             self.state.remember(uid,"assistant",[{"type":"output_text","text":"\n\n".join(replies)[:16000]}])
-            if sticker_requested and not images and self.state.epoch(uid) == epoch:
-                await self.maybe_send_butters_sticker(uid, epoch)
+            if sticker_mood in BUTTERS_STICKER_IDS and not images and self.state.epoch(uid) == epoch:
+                await self.maybe_send_butters_sticker(uid, epoch, sticker_mood)
         for raw in images[:2]:
             if self.state.epoch(uid) != epoch:
                 return
