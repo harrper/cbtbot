@@ -17,7 +17,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.9"
+VERSION = "codex-relay-2.10"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
 STICKER_MARKERS = re.compile(r"\[\[BUTTERS_STICKER(?::([a-z]+))?\]\]")
@@ -32,9 +32,16 @@ BUTTERS_STICKER_IDS = {
 REPLY_BREAK = "[[NEXT_MESSAGE]]"
 RETAKE = "[[RETAKE]]"
 RECEIPT_EMOJI = "👀"
-AUDIO_HEARD_EMOJI = "👌"
-CHAT_REACTIONS = {"joy": "🎉", "funny": "😁", "warm": "❤", "surprise": "🤯", "support": "🤗"}
-REACTION_MARKER = re.compile(r"\[\[REACTION:([a-z]+)\]\]")
+MEDIA_RECEIVED_EMOJI = "👌"
+REACTION_ALIASES = {"joy": "🎉", "funny": "😁", "warm": "❤", "surprise": "🤯", "support": "🤗"}
+# Standard emoji reactions documented by Telegram Bot API under ReactionTypeEmoji.
+TELEGRAM_REACTION_EMOJI = (
+    "❤ 👍 👎 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 "
+    "🤣 ⚡ 🍌 🏆 💔 🤨 😐 🍓 🍾 💋 🖕 😈 😴 😭 🤓 👻 👨‍💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 "
+    "🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷‍♂ 🤷 🤷‍♀ 😡"
+).split()
+CANONICAL_REACTIONS = {emoji.replace("\ufe0f", ""): emoji for emoji in TELEGRAM_REACTION_EMOJI}
+REACTION_MARKER = re.compile(r"\[\[REACTION:([^\]\r\n]+)\]\]")
 BUTTERS_STYLE = (
     "Для этого ответа возьми манеру Баттерса из South Park: говори тепло, искренне "
     "и немного застенчиво, с мягким простодушным юмором. Иногда уместно короткое "
@@ -53,10 +60,11 @@ BUTTERS_STYLE = (
     f"шуточного черновика и отделить его от полноценного ответа строкой {RETAKE}. "
     "Полноценный ответ должен работать и без черновика. Для заданий и личных тем "
     "этот приём не используй. "
-    "Иногда по смыслу реагируй эмодзи на входящее сообщение. Для этого в конце ответа "
-    "добавь один служебный маркер: [[REACTION:joy]] (хорошая новость), "
-    "[[REACTION:funny]] (шутка), [[REACTION:warm]] (тёплое сообщение), "
-    "[[REACTION:surprise]] (удивление) или [[REACTION:support]] (поддержка). "
+    "Иногда по смыслу реагируй эмодзи на входящее сообщение. В конце поставь "
+    "маркер с одним эмодзи, например [[REACTION:😡]] или [[REACTION:🎉]]. "
+    "Кроме радостных уместны сомнение, грусть или недовольство. Реагируй на "
+    "ситуацию или шутку с учётом отношений. Доступные реакции Telegram: "
+    f"{' '.join(TELEGRAM_REACTION_EMOJI)}. "
     "Можно оставить реакцию без текста, если человеку достаточно реакции и запроса нет. "
     "Если реакция неуместна, не добавляй маркер. "
     "Иногда дополни ответ стикером Баттерса. На отдельной строке в конце выбери "
@@ -485,18 +493,18 @@ class Helper:
                 await self.say(uid, "Не удалось разобрать речь. Попробуй записать ещё раз или напиши текстом.")
                 return
             parts.insert(0, {"type": "input_text", "text": transcript[:20000]})
+        if audio or any(part["type"] == "telegram_image" for part in parts):
             receipt_id = self.state.receipt_id(uid, jid)
             if receipt_id is not None:
-                await self.set_reaction(uid, receipt_id, AUDIO_HEARD_EMOJI)
+                await self.set_reaction(uid, receipt_id, MEDIA_RECEIVED_EMOJI)
         history = self.state.history(uid)
         result = await self.response(history+[{"role":"user","content":parts}], image=cmd=="/image",uid=uid)
         if self.state.epoch(uid) != epoch:
             return
         answer, images = self.output(result)
         reaction_match = REACTION_MARKER.search(answer)
-        reaction = CHAT_REACTIONS.get(reaction_match[1]) if reaction_match else None
-        if reaction is None and audio:
-            reaction = AUDIO_HEARD_EMOJI
+        requested = reaction_match[1].strip().replace("\ufe0f", "") if reaction_match else ""
+        reaction = REACTION_ALIASES.get(requested) or CANONICAL_REACTIONS.get(requested)
         answer = REACTION_MARKER.sub("", answer)
         sticker_matches = list(STICKER_MARKERS.finditer(answer))
         sticker_mood = (sticker_matches[-1][1] or "happy") if sticker_matches else None
@@ -514,7 +522,7 @@ class Helper:
         if len(replies) > 3:
             replies[2:] = ["\n\n".join(replies[2:])]
         if not replies and not images:
-            if reaction_match and reaction_match[1] in CHAT_REACTIONS and await self.finish_receipt(uid, jid, reaction):
+            if reaction and await self.finish_receipt(uid, jid, reaction):
                 self.state.remember(uid, "user", parts)
                 return
             raise RuntimeError("Empty model response")

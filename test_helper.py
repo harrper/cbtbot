@@ -177,25 +177,28 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.helper.download.assert_not_awaited()
         self.helper.response.assert_not_awaited()
 
-    async def test_voice_receipt_becomes_heard_then_contextual_reaction(self):
-        message = update(text="")["message"]
-        message["voice"] = {"file_id": "voice"}
-        self.state.add(update())
-        self.state.record_receipt(1, 21)
-        self.helper.transcribe = AsyncMock(return_value="У меня получилось!")
-        self.helper.response = AsyncMock(return_value={"output":[{"type":"message","content":[
-            {"type":"output_text","text":"Ого, молодец! [[REACTION:joy]]"}
-        ]}]})
-        await self.helper.process(1, message)
-        self.helper.say.assert_awaited_once_with(VIKA, "Ого, молодец!")
-        reactions = [call.args[1] for call in self.helper.telegram.await_args_list
-                     if call.args[0] == "setMessageReaction"]
-        self.assertEqual(reactions, [
-            {"chat_id":VIKA,"message_id":21,"reaction":[{"type":"emoji","emoji":"👌"}]},
-            {"chat_id":VIKA,"message_id":21,"reaction":[{"type":"emoji","emoji":"🎉"}]},
-        ])
-        self.assertIsNone(self.state.receipt_id(VIKA,1))
-
+    async def test_media_receipt_is_temporary_and_can_be_replaced_by_negative_reaction(self):
+        for kind, marker, final in (("voice", "", []), ("photo", " [[REACTION:👎]]", [{"type":"emoji","emoji":"👎"}])):
+            with self.subTest(kind=kind):
+                self.helper.telegram.reset_mock()
+                self.helper.say.reset_mock()
+                message = update(text="")["message"]
+                message[kind] = {"file_id": "voice"} if kind == "voice" else [{"file_id":"photo"}]
+                self.state.add(update())
+                self.state.record_receipt(1, 21)
+                self.helper.transcribe = AsyncMock(return_value="У меня получилось!")
+                self.helper.response = AsyncMock(return_value={"output":[{"type":"message","content":[
+                    {"type":"output_text","text":"Вот как." + marker}
+                ]}]})
+                await self.helper.process(1, message)
+                self.helper.say.assert_awaited_once_with(VIKA, "Вот как.")
+                reactions = [call.args[1] for call in self.helper.telegram.await_args_list
+                             if call.args[0] == "setMessageReaction"]
+                self.assertEqual(reactions, [
+                    {"chat_id":VIKA,"message_id":21,"reaction":[{"type":"emoji","emoji":"👌"}]},
+                    {"chat_id":VIKA,"message_id":21,"reaction":final},
+                ])
+                self.assertIsNone(self.state.receipt_id(VIKA,1))
 
     async def test_empty_and_cancelled_transcripts_never_reach_codex(self):
         from unittest.mock import patch
