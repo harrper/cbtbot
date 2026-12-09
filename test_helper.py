@@ -77,6 +77,36 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Ответ: 7",json.dumps(state.history(OWNER)))
         state.db.close()
 
+    async def test_reply_parts_send_in_order_and_clear_ack_after_first_message(self):
+        from main import REPLY_BREAK
+
+        state = State(":memory:")
+        self.addCleanup(state.db.close)
+        message = update()["message"]
+        state.add(update(), acknowledge=True)
+        state.record_ack(1, 41)
+        helper = Helper.__new__(Helper)
+        helper.state = state
+        events = []
+
+        async def telegram(method, data):
+            events.append((method, data))
+            return True
+
+        helper.telegram = telegram
+        text = f"Ой, правда?\n{REPLY_BREAK}\nРасскажи, как это было!"
+        helper.response = AsyncMock(return_value={
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+        })
+        await helper.process(1, message)
+        self.assertEqual(events[1:], [
+            ("sendMessage", {"chat_id": VIKA, "text": "Ой, правда?"}),
+            ("deleteMessage", {"chat_id": VIKA, "message_id": 41}),
+            ("sendMessage", {"chat_id": VIKA, "text": "Расскажи, как это было!"}),
+        ])
+        self.assertNotIn(REPLY_BREAK, json.dumps(state.history(VIKA)))
+
+
 class AudioTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.state = State(":memory:")

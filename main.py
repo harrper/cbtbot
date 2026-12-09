@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -16,16 +17,21 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import uuid
 
-VERSION = "codex-relay-2.4"
+VERSION = "codex-relay-2.5"
 BUTTERS_STICKER_PACK = "ButtersSouthPark_by_fStikBot"
 STICKER_MARKER = "[[BUTTERS_STICKER]]"
+REPLY_BREAK = "[[NEXT_MESSAGE]]"
 BUTTERS_STYLE = (
     "Для этого ответа возьми манеру Баттерса из South Park: говори тепло, искренне "
     "и немного застенчиво, с мягким простодушным юмором. Иногда уместно короткое "
     "«ой, ну надо же!». В русском говори о себе в мужском роде: «я понял», "
     "«я бы пошёл». Сохраняй живую разговорную интонацию и на серьёзные темы, "
     "выбирая тёплые слова и убирая шутки там, где они неуместны. "
-    "Ты всё ещё ИИ-помощник. После лёгкой шутки, приветствия или радостной реакции "
+    "Ты всё ещё ИИ-помощник. В живом разговоре можешь отправить две-три короткие реплики "
+    "отдельно, например сперва реакцию, потом мысль или вопрос. Для этого поставь "
+    f"{REPLY_BREAK} отдельной строкой между репликами. Обычный связный ответ оставь "
+    "целиком, если пауза между сообщениями не нужна. "
+    "После лёгкой шутки, приветствия или радостной реакции "
     "можешь добавить отдельной последней строкой [[BUTTERS_STICKER]], если уместен "
     "весёлый стикер. В серьёзных ответах и заданиях этот маркер не нужен."
 )
@@ -58,30 +64,18 @@ SYSTEM = """Ты ИИ-помощник для личного чата. Ты не
 В Telegram используй простой текст, понятные формулы без LaTeX-разметки.
 На личный вопрос к отцу объясни, что нужно написать ему лично."""
 ACKNOWLEDGMENTS = (
-    "Понял, дай-ка секунду!",
-    "Ага, я услышал!",
-    "Ой, секундочку, я разберусь!",
-    "Угу, я уже гляжу.",
-    "Понял! Сейчас поразмыслю.",
-    "Так-так, сейчас посмотрю.",
-    "Ага, взялся!",
-    "Услышал тебя! Дай-ка подумать.",
-    "Ой, дай-ка я гляну.",
-    "Ага, сообщение у меня.",
-    "М-м, сейчас прикину.",
-    "Хорошо, я уже занялся.",
-    "Понял тебя! Сейчас соображу.",
-    "Угу, дай-ка минутку.",
-    "Ага, я тут. Сейчас разберусь.",
-    "Так, я на связи!",
-    "Понял, сейчас погляжу.",
-    "Секундочку, я уже думаю.",
-    "Ага! Давай-ка посмотрим.",
-    "Угу, услышал. Берусь!",
-    "Ой, я тут, я уже смотрю!",
-    "Понял! Подумаю, как лучше ответить.",
-    "Дай-ка я с этим разберусь.",
-    "Ага, уже взялся за дело.",
+    "Ага!",
+    "Угу.",
+    "Окей!",
+    "Ща.",
+    "Понял!",
+    "Ага, понял.",
+    "Угу, услышал.",
+    "О, вижу!",
+    "Ой, ага!",
+    "М-м, угу.",
+    "Так, ага.",
+    "Окей, понял.",
 )
 INTRO = """Ой, привет! Я ИИ-помощник. Можешь задать вопрос, прислать фото задания, записать голосовое или попросить нарисовать картинку. Мне отвечает отдельный Codex на домашнем компьютере.
 У меня нет доступа к данным папы и его перепискам. Каждый из вас общается со мной отдельно.
@@ -453,17 +447,30 @@ class Helper:
             return
         answer, images = self.output(result)
         sticker_requested = answer.rstrip().endswith(STICKER_MARKER)
-        answer = answer.replace(STICKER_MARKER, "").strip()
-        if not answer and not images:
+        answer = answer.replace(STICKER_MARKER, "")
+        sections = re.split(r"(?m)^[ \t]*" + re.escape(REPLY_BREAK) + r"[ \t]*$", answer)
+        replies = [section.replace(REPLY_BREAK, "").strip() for section in sections]
+        replies = [reply for reply in replies if reply]
+        if len(replies) > 3:
+            replies[2:] = ["\n\n".join(replies[2:])]
+        if not replies and not images:
             raise RuntimeError("Empty model response")
         # Store only this user's history. An uncertain delivery is not automatically replayed.
         self.state.remember(uid,"user",parts)
-        if answer:
-            await self.say(uid, answer[:TELEGRAM_TEXT_CHUNK])
-            await self.remove_ack(uid, jid)
-            if len(answer) > TELEGRAM_TEXT_CHUNK:
-                await self.say(uid, answer[TELEGRAM_TEXT_CHUNK:])
-            self.state.remember(uid,"assistant",[{"type":"output_text","text":answer[:16000]}])
+        if replies:
+            for index, reply in enumerate(replies):
+                if self.state.epoch(uid) != epoch:
+                    return
+                if index == 0:
+                    await self.say(uid, reply[:TELEGRAM_TEXT_CHUNK])
+                    await self.remove_ack(uid, jid)
+                    if len(reply) > TELEGRAM_TEXT_CHUNK and self.state.epoch(uid) == epoch:
+                        await self.say(uid, reply[TELEGRAM_TEXT_CHUNK:])
+                else:
+                    await self.say(uid, reply)
+            if self.state.epoch(uid) != epoch:
+                return
+            self.state.remember(uid,"assistant",[{"type":"output_text","text":"\n\n".join(replies)[:16000]}])
             if sticker_requested and not images and self.state.epoch(uid) == epoch:
                 await self.maybe_send_butters_sticker(uid, epoch)
         for raw in images[:2]:
